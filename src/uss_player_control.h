@@ -155,6 +155,38 @@ static inline void uss_player_queue_swap(UssPlayerControl* player,const UssPairO
     p->transaction_started=player->automatic->formation->work.started_ms;
     p->utility=owner->utility;p->ordinary=owner->ordinary;
 }
+/* HOTFIX-003: observation-only wait after an abandoned pre-attachment draw. Inside the ORIGINAL deadline it requires (1) the exact pair/owner/context
+ * still current, and (2) a coherent settled selection seen identically on two consecutive owner ticks: selector 1..3, held entity == that slot's entity,
+ * the primary action row settled (phase/timer/flag47 via the existing predicate, row selector word == selector, block 0), global guard and state byte 0,
+ * and both original members still parented. It issues no selection/attachment/publication/restore, never resumes the abandoned draw and never renews
+ * the deadline. Each tick it keeps release_required set, so only a fresh press after release can start new work. Expiry or drift is a real failure. */
+static int uss_player_abandon_settled(const UssCoreObservation* c)
+{
+    uint32_t sel=c->inventory.active_selector,slot;
+    if(!c->valid || !c->pair_matched || sel<1 || sel>3)return 0;
+    slot=c->inventory.slots[sel-1];
+    return publication_id(slot) && c->inventory.held==slot && c->primary.valid && c->primary.settled &&
+        u32(c->primary.fields.row+4)==sel && u32(c->primary.fields.row+28)==0 && c->primary.fields.global_guard==0 &&
+        c->primary.fields.state_byte==0 && c->utility.parent_matches && c->ordinary.parent_matches;
+}
+static inline unsigned uss_player_abandon_gate(UssPlayerControl* player,UssFormationRuntime* r,const UssCoreObservation* current,uint64_t now)
+{
+    UssPairAbandon* a=&r->abandon;UssPairTransaction anchor;uint32_t words[4];
+    memset(&player->pending,0,sizeof(player->pending));player->settings->release_required=1;
+    memset(&anchor,0,sizeof(anchor));anchor.order=USS_PAIR_DRAW;anchor.origin=a->origin;anchor.expected_support=a->expected_support;
+    if(now<a->started_ms || now>=a->deadline_ms || !pair_guard_context(&anchor,&r->observed)){
+        const char* why=(now<a->started_ms || now>=a->deadline_ms)?"ABANDON_SETTLEMENT_TIMEOUT":"ABANDON_CONTEXT_CHANGED";
+        r->life.phase=USS_LIFE_PAUSED;pair_owner_interrupt(&r->life.owner);memset(a,0,sizeof(*a));
+        return automatic_stop(player->automatic,why);
+    }
+    if(!uss_player_abandon_settled(current)){a->stable=0;player->reason="ABANDON_WAIT_SETTLE";return USS_CONTROL_WORK;}
+    words[0]=u32(current->primary.fields.row+4);words[1]=u32(current->primary.fields.row+16);words[2]=u32(current->primary.fields.row+24);words[3]=u32(current->primary.fields.row+28);
+    if(a->stable && a->last_sel==current->inventory.active_selector && a->last_held==current->inventory.held && !memcmp(a->last_words,words,sizeof(words)))++a->stable;
+    else a->stable=1;
+    a->last_sel=current->inventory.active_selector;a->last_held=current->inventory.held;memcpy(a->last_words,words,sizeof(words));
+    if(a->stable<2){player->reason="ABANDON_WAIT_STABLE";return USS_CONTROL_WORK;}
+    memset(a,0,sizeof(*a));player->reason="ABANDON_SETTLED";return USS_CONTROL_WORK;
+}
 static inline unsigned uss_player_control(void* user,UssCoreLifecycle* life,const UssCoreObservation* current,uint64_t now)
 {
     UssPlayerControl* player=(UssPlayerControl*)user;UssAutomaticController* automatic;
@@ -165,6 +197,9 @@ static inline unsigned uss_player_control(void* user,UssCoreLifecycle* life,cons
     busy=runtime->work.phase==USS_PAIR_ACTIVE || automatic->replacement.phase==USS_REPLACE_ACTIVE;
     queueable=runtime->work.phase==USS_PAIR_ACTIVE && runtime->work.order==USS_PAIR_DRAW &&
         automatic->replacement.phase!=USS_REPLACE_ACTIVE;
+    if(runtime->abandon.active && (now<runtime->abandon.started_ms || now>=runtime->abandon.deadline_ms)){ /* HOTFIX-003: original-deadline expiry is enforced even while input is unknown */
+        runtime->life.phase=USS_LIFE_PAUSED;pair_owner_interrupt(&runtime->life.owner);memset(&runtime->abandon,0,sizeof(runtime->abandon));
+        memset(&player->pending,0,sizeof(player->pending));return automatic_stop(automatic,"ABANDON_SETTLEMENT_TIMEOUT");}
     if(player->pending.present && (!uss_player_pending_current(player,life) || now<runtime->work.started_ms ||
         now>=runtime->work.deadline_ms || (runtime->work.phase==USS_PAIR_COMPLETE && current->inventory.active_selector!=3)))
         memset(&player->pending,0,sizeof(player->pending));
@@ -213,6 +248,7 @@ static inline unsigned uss_player_control(void* user,UssCoreLifecycle* life,cons
         if(status==USS_CONTROL_STOP || runtime->work.phase==USS_PAIR_CANCELLED)memset(&player->pending,0,sizeof(player->pending));
         player->reason=automatic->reason;return status;
     }
+    if(runtime->abandon.active)return uss_player_abandon_gate(player,runtime,current,now);
     if(player->pending.present){
         if(!uss_player_pending_current(player,life))memset(&player->pending,0,sizeof(player->pending));
         else if(runtime->work.phase==USS_PAIR_COMPLETE && current->pair_matched &&
@@ -247,8 +283,13 @@ static inline unsigned uss_player_control(void* user,UssCoreLifecycle* life,cons
     target=life->owner.utility;
     if(gesture.dedicated && current->inventory.slots[2]==target.entity){
         if(current->inventory.active_selector==3)return USS_CONTROL_IDLE;
-        if(runtime->io.select(runtime->io.user,current,3)!=USS_PAIR_SERVICE_DONE)
-            return automatic_stop(automatic,"UTILITY_SELECTION_FAILED");
+        {UssPairServiceResult selected=runtime->io.select(runtime->io.user,current,3);
+            if(selected==USS_PAIR_SERVICE_NOT_READY_BEFORE_ENTRY){
+                /* Native selection was provably not ready and nothing was entered. Consume this press: no retry, no queue, no forced selection.
+                 * A fresh press after release is the only way to ask again. Every other non-DONE result stays terminal. */
+                memset(&player->pending,0,sizeof(player->pending));player->settings->release_required=1;
+                player->reason="UTILITY_SELECTION_NOT_READY_IGNORED";return USS_CONTROL_IDLE;}
+            if(selected!=USS_PAIR_SERVICE_DONE)return automatic_stop(automatic,"UTILITY_SELECTION_FAILED");}
         player->reason="UTILITY_SELECTED";return USS_CONTROL_WORK;
     }
     if(!gesture.dedicated && current->inventory.slots[2]==target.entity)target=life->owner.ordinary;

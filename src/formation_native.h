@@ -103,7 +103,7 @@ static UssPairServiceResult formation_native_select(void* user,const UssCoreObse
         !publication_id(current.inventory.slots[slot-1]))return USS_PAIR_SERVICE_STOP;
     if(!formation_native_selection_ready(&current) && !formation_solo_draw_ready(native->runtime,&current) && !formation_controller_draw_ready(native->runtime,&current)){
         native->reason="SELECT_NOT_READY_BEFORE_ENTRY";
-        return slot==1?USS_PAIR_SERVICE_WAIT:USS_PAIR_SERVICE_STOP;
+        return slot==1?USS_PAIR_SERVICE_WAIT:slot==3?USS_PAIR_SERVICE_NOT_READY_BEFORE_ENTRY:USS_PAIR_SERVICE_STOP;
     }
     native->reason="SELECT_ENTRY_PINS";
     if(native->api->module_base("game.dll",&size)!=base || !uss_selection_entry_pins(&reader,base,size,&addresses) ||
@@ -113,7 +113,7 @@ static UssPairServiceResult formation_native_select(void* user,const UssCoreObse
     if(!formation_native_current_scope(native,expected,&current,0))return USS_PAIR_SERVICE_STOP;
     if(!formation_native_selection_ready(&current) && !formation_solo_draw_ready(native->runtime,&current) && !formation_controller_draw_ready(native->runtime,&current)){
         native->reason="SELECT_NOT_READY_BEFORE_ENTRY";
-        return slot==1?USS_PAIR_SERVICE_WAIT:USS_PAIR_SERVICE_STOP;
+        return slot==1?USS_PAIR_SERVICE_WAIT:slot==3?USS_PAIR_SERVICE_NOT_READY_BEFORE_ENTRY:USS_PAIR_SERVICE_STOP;
     }
     ++native->effects;native->reason="SELECT_ENTERED";
     if(!native->invoke(native->invoke_user,USS_EFFECT_SELECT,addresses.state,addresses.weapon,

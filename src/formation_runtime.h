@@ -15,6 +15,14 @@ typedef struct UssFormationIo {
     UssPublicationSend (*send)(void*,const UssPublicationCapture*,uint64_t);
     void (*acknowledge)(void*,uint32_t,uint32_t,UssPairLabel); /* Optional event-bound HUD handling. */
 } UssFormationIo;
+/* HOTFIX-003: observation-only record of one abandoned pre-attachment draw. It owns no effect, no timer and no deadline of its own: deadline_ms is the
+ * abandoned transaction's ORIGINAL deadline. 'stable' counts consecutive owner ticks that showed the identical settled snapshot. */
+typedef struct UssPairAbandon {
+    unsigned active,stable;
+    uint64_t started_ms,deadline_ms;
+    UssPairObservation origin;
+    uint32_t expected_support,last_sel,last_held,last_words[4];
+} UssPairAbandon;
 struct UssFormationRuntime {
     UssCoreLifecycle life;
     UssPickupHistory history;
@@ -29,6 +37,7 @@ struct UssFormationRuntime {
     UssFormationIo io;
     unsigned thread,busy;
     unsigned controller_draw; /* Set only by recognized Default-controller input. */
+    UssPairAbandon abandon;
     unsigned command_bundle_valid,command_decision; /* Last command diagnostics only. */
     const char* reason;
 };
@@ -213,6 +222,12 @@ static inline UssPairPhase uss_formation_tick(UssFormationRuntime* r)
         if(!formation_refresh(r) || !uss_lifecycle_complete(&r->life,r->thread,&r->latest,&r->work)){
             pair_cancel(&r->work,"CORE_COMPLETION_CHANGED");phase=USS_PAIR_CANCELLED;
         }
+    }
+    if(phase==USS_PAIR_ABANDONED){
+        /* Retire the draw without touching the failure latch: no pause, no owner interrupt, no controller stop. The transaction returns to IDLE. */
+        memset(&r->abandon,0,sizeof(r->abandon));r->abandon.active=1;r->abandon.started_ms=r->work.started_ms;r->abandon.deadline_ms=r->work.deadline_ms;
+        r->abandon.origin=r->work.origin;r->abandon.expected_support=r->work.expected_support;
+        memset(&r->work,0,sizeof(r->work));r->controller_draw=0;r->reason="SELECTION_ABANDONED_PRE_ATTACH";r->busy=0;return phase;
     }
     if(phase==USS_PAIR_CANCELLED){r->life.phase=USS_LIFE_PAUSED;pair_owner_interrupt(&r->life.owner);}
     r->reason=r->work.reason;r->busy=0;return phase;

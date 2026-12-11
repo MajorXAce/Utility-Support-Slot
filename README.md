@@ -69,6 +69,7 @@ to try it and report issues.
 - USS is currently incompatible with 8 Player Mod, even when playing solo.
 - If a Silo pod is destroyed while its remote is stored, a ghost remote can remain
   attached until you die. It is a visual bug and shouldn't affect gameplay.
+- In Dedicated mode, switching from the utility weapon to your secondary can play the equip animation twice.
 
 ## Bug reports
 

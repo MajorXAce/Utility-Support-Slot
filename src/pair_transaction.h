@@ -21,12 +21,17 @@ typedef enum UssPairOrder {
     USS_PAIR_ORDINARY_FIRST=1,USS_PAIR_UTILITY_FIRST,USS_PAIR_DRAW,USS_PAIR_RETAINED
 } UssPairOrder;
 typedef enum UssPairPhase {
-    USS_PAIR_IDLE=0,USS_PAIR_ACTIVE,USS_PAIR_COMPLETE,USS_PAIR_CANCELLED
+    USS_PAIR_IDLE=0,USS_PAIR_ACTIVE,USS_PAIR_COMPLETE,USS_PAIR_CANCELLED,
+    USS_PAIR_ABANDONED /* HOTFIX-003: a pre-attachment draw retired on a selection divergence; not a failure */
 } UssPairPhase;
 typedef enum UssPairServiceResult {
     USS_PAIR_SERVICE_STOP=0,
     USS_PAIR_SERVICE_DONE,
-    USS_PAIR_SERVICE_WAIT /* Only pre-entry readiness/publication refusal may wait. */
+    USS_PAIR_SERVICE_WAIT, /* Only pre-entry readiness/publication refusal may wait. */
+    /* HOTFIX-006: returned by formation_native_select for slot 3 only, at a readiness check that precedes the entry counter and the native call.
+     * It is neither WAIT nor DONE: every existing caller compares against DONE or WAIT, so it behaves as STOP there. Only the Dedicated
+     * player-control route consumes it, and only as 'ignore this press'. It is a result of this invocation, never a cached reason string. */
+    USS_PAIR_SERVICE_NOT_READY_BEFORE_ENTRY
 } UssPairServiceResult;
 typedef enum UssPairLabel {
     USS_PAIR_STORE_NEW_UTILITY=1,USS_PAIR_CAPTURE_UTILITY_FIRST,
@@ -105,6 +110,29 @@ static int pair_guard(const UssPairTransaction* work,const UssPairObservation* o
        (!work->primary_requested && observed->active!=origin->active))) return 0;
     return 1;
 }
+/* HOTFIX-003: pair_guard without its selection term. The selection comparison is the only operand removed; every pair/owner/context/member/parent/
+ * eligibility/input operand is identical to pair_guard, so a context failure can never be mistaken for a selection divergence. */
+static int pair_guard_context(const UssPairTransaction* work,const UssPairObservation* observed)
+{
+    const UssPairObservation* origin=&work->origin;
+    if(!pair_scope(observed) || observed->epoch!=origin->epoch ||
+       observed->host!=origin->host || observed->joined_client!=origin->joined_client ||
+       observed->local_only!=origin->local_only || observed->pair_generation!=origin->pair_generation ||
+       observed->guard_generation!=origin->guard_generation ||
+       !pair_context_equal(&origin->context,&observed->context) ||
+       !pair_member_equal(&origin->utility,&observed->utility) ||
+       !pair_member_equal(&origin->ordinary,&observed->ordinary) || observed->support!=work->expected_support)
+        return 0;
+    if(observed->utility_parent && observed->utility_parent!=observed->context.avatar) return 0;
+    if(observed->ordinary_parent && observed->ordinary_parent!=observed->context.avatar) return 0;
+    if((work->order==USS_PAIR_DRAW || work->order==USS_PAIR_RETAINED) && (!observed->eligible || !observed->formed || observed->input ||
+       observed->utility_parent!=observed->context.avatar || observed->ordinary_parent!=observed->context.avatar)) return 0;
+    return 1;
+}
+/* Only an ordinary managed DRAW whose exact pair/context is still current and that has entered no attachment/publication may be abandoned.
+ * primary_requested is set only after an accepted (read-back verified) selection, so no uncertain primary effect can reach this path. */
+static int pair_abandon_qualified(const UssPairTransaction* work,const UssPairObservation* observed)
+{return work->order==USS_PAIR_DRAW && !work->attachment_consumed && !work->index && pair_guard_context(work,observed);}
 static inline int uss_pair_begin(UssPairTransaction* work,const UssPairServices* services,
     const UssPairObservation* origin,UssPairOrder order,uint32_t selected,unsigned switch_on_pickup,
     const UssPairMember* draw_target,uint64_t now)
@@ -160,7 +188,9 @@ static inline UssPairPhase uss_pair_tick(UssPairTransaction* work,const UssPairS
     if(!pair_services_valid(services)) {pair_cancel(work,"SERVICES_CHANGED");return work->phase;}
     if(now<work->started_ms || now>=work->deadline_ms) {pair_cancel(work,"TIMEOUT");return work->phase;}
     current=services->observe(services->user);
-    if(!pair_guard(work,&current)) {pair_cancel(work,"CONTEXT_OR_PICKUP_CHANGED");return work->phase;}
+    if(!pair_guard(work,&current)) {
+        if(pair_abandon_qualified(work,&current)) {work->phase=USS_PAIR_ABANDONED;work->reason="SELECTION_ABANDONED_PRE_ATTACH";return work->phase;}
+        pair_cancel(work,"CONTEXT_OR_PICKUP_CHANGED");return work->phase;}
     if(!work->primary_requested) {
         if(current.active!=1){
             status=services->select_slot(services->user,&current,1);
@@ -170,7 +200,9 @@ static inline UssPairPhase uss_pair_tick(UssPairTransaction* work,const UssPairS
         work->primary_requested=1; /* Only after accepted selection or already-primary. */
         current=services->observe(services->user);
     }
-    if(!pair_guard(work,&current) || current.active!=1) {pair_cancel(work,"SELECTION_CHANGED");return work->phase;}
+    if(!pair_guard(work,&current) || current.active!=1) {
+        if(pair_abandon_qualified(work,&current)) {work->phase=USS_PAIR_ABANDONED;work->reason="SELECTION_ABANDONED_PRE_ATTACH";return work->phase;}
+        pair_cancel(work,"SELECTION_CHANGED");return work->phase;}
     status=services->primary_ready(services->user,&current);
     if(status==USS_PAIR_SERVICE_WAIT) return work->phase;
     if(status!=USS_PAIR_SERVICE_DONE) {pair_cancel(work,"PRIMARY_GUARD_FAILED");return work->phase;}

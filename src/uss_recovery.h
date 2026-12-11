@@ -61,6 +61,12 @@ static inline int recovery_lifetime(const UssRecoveryWork* work,const UssPairOwn
         owner->context_generation==work->owner.context_generation && owner->pair_generation==work->owner.pair_generation &&
         owner->guard_generation==work->owner.guard_generation && pair_owner_context_equal(&owner->context,&work->owner.context);
 }
+/* Hotfix: local-only. The restore returned and was verified, the pair is cleared, nothing is in flight and nothing was published; the selection has moved on. Release the cosmetic remainder. */
+static inline unsigned recovery_release_selection(UssRecoveryWork* work,UssPublicationState* publication)
+{uss_publication_reset(publication);work->phase=USS_RECOVERY_COMPLETE;work->reason="LONE_RECOVERY_LOCAL_SELECTION_RELEASED";return USS_CONTROL_WORK;}
+/* Hotfix: published scope. The publication call already returned (local native return, not a remote acknowledgement); only the cosmetic return remains. */
+static inline unsigned recovery_release_after_publication(UssRecoveryWork* work,UssPublicationState* publication)
+{uss_publication_reset(publication);work->phase=USS_RECOVERY_COMPLETE;work->reason="LONE_RECOVERY_RELEASED_AFTER_PUBLICATION";return USS_CONTROL_WORK;}
 static inline int recovery_effect(UssRecoveryWork* work,const UssRecoveryIo* io,const UssRecoverySnapshot* snapshot,
     UssRecoveryEffect effect,uint32_t slot)
 {
@@ -178,13 +184,19 @@ static inline unsigned uss_recovery_tick(UssRecoveryWork* work,UssCoreLifecycle*
     }
     if(snapshot.inventory.slots[2]!=work->survivor.entity)return recovery_cancel(work,"SURVIVOR_SLOT_CHANGED");
     if(work->phase==USS_RECOVERY_PRIMARY){
-        if(snapshot.inventory.active_selector!=1 && snapshot.inventory.active_selector!=work->selected)return recovery_cancel(work,"RECOVERY_PLAYER_SELECTION_CHANGED");
+        if(snapshot.inventory.active_selector!=1 && snapshot.inventory.active_selector!=work->selected){
+            if(work->local_only)return recovery_release_selection(work,publication);
+            /* Published scope: bounded wait under the ORIGINAL phase deadline; nothing is entered or forced. */
+            work->reason="WAIT_RECOVERY_SELECTION_RETURN"; return USS_CONTROL_WORK;}
         if(snapshot.inventory.active_selector!=1 && !recovery_effect(work,io,&snapshot,USS_RECOVERY_SELECT_PRIMARY,1))
             return recovery_cancel(work,"RECOVERY_PRIMARY_FAILED");
         work->phase=USS_RECOVERY_SEND;return USS_CONTROL_WORK;
     }
-    if(snapshot.inventory.active_selector!=1)
-        return recovery_cancel(work,"RECOVERY_PRIMARY_CHANGED");
+    if(snapshot.inventory.active_selector!=1){
+        if(work->local_only)return recovery_release_selection(work,publication);
+        if(work->phase==USS_RECOVERY_SEND && !(work->consumed&(1u<<(unsigned)USS_RECOVERY_PUBLISH))){work->reason="WAIT_RECOVERY_SELECTION_RETURN"; return USS_CONTROL_WORK;}
+        if(work->phase==USS_RECOVERY_SELECTION && (work->consumed&(1u<<(unsigned)USS_RECOVERY_PUBLISH)))return recovery_release_after_publication(work,publication);
+        return recovery_cancel(work,"RECOVERY_PRIMARY_CHANGED");}
     if(work->phase==USS_RECOVERY_SEND){
         if(!snapshot.primary.valid)return recovery_cancel(work,"RECOVERY_PRIMARY_UNKNOWN");
         if(!snapshot.primary.ready){work->reason="WAIT_RECOVERY_PRIMARY";return USS_CONTROL_WORK;}
